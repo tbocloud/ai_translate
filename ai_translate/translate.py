@@ -2,6 +2,7 @@ import frappe
 import requests
 import json
 import logging
+import math
 import os
 import time
 from datetime import datetime
@@ -17,10 +18,21 @@ GROQ_DEFAULT_MODEL = "qwen/qwen3.8-27b"
 # On HTTP 429 (rate limit), wait as long as the provider asks and try again
 RATE_LIMIT_MAX_RETRIES = 3
 RATE_LIMIT_MAX_WAIT = 30  # seconds, per retry
+RATE_LIMIT_DEFAULT_WAIT = 6  # seconds, when the provider gives no usable delay
+# Seconds of retry waiting allowed per request (or job), all calls together.
+# Keeps a bulk run well inside the web worker timeout (gunicorn --timeout 120).
+RATE_LIMIT_WAIT_BUDGET = 20
+
+# bulk_ai_translate_items stops starting new items after this many seconds,
+# so the items already translated are returned before the worker timeout.
+BULK_TIME_LIMIT = 60
 
 
 def get_groq_model():
-    return (frappe.conf.get("groq_model") or os.getenv("GROQ_MODEL") or GROQ_DEFAULT_MODEL).strip()
+    for value in (frappe.conf.get("groq_model"), os.getenv("GROQ_MODEL")):
+        if value and str(value).strip():
+            return str(value).strip()
+    return GROQ_DEFAULT_MODEL
 
 
 def get_rate_limit_wait(response):
@@ -32,30 +44,51 @@ def get_rate_limit_wait(response):
             wait = float(retry_after)
         except ValueError:
             wait = None
+        if wait is not None and not math.isfinite(wait):
+            wait = None
 
     if wait is None:
         # e.g. "Please try again in 6s", "try again in 1m2.5s", "try again in 450ms"
-        ms = re.search(r"try again in ([\d.]+)ms", response.text)
-        sec = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", response.text)
-        if ms:
-            wait = float(ms.group(1)) / 1000
-        elif sec:
-            wait = int(sec.group(1) or 0) * 60 + float(sec.group(2))
+        number = r"\d+(?:\.\d+)?"
+        ms = re.search(rf"try again in ({number})ms", response.text)
+        sec = re.search(rf"try again in (?:(\d+)m)?({number})s", response.text)
+        try:
+            if ms:
+                wait = float(ms.group(1)) / 1000
+            elif sec:
+                wait = int(sec.group(1) or 0) * 60 + float(sec.group(2))
+        except ValueError:
+            wait = None
 
     if wait is None:
-        wait = 6
+        wait = RATE_LIMIT_DEFAULT_WAIT
     return min(max(wait, 1), RATE_LIMIT_MAX_WAIT)
 
 
 def post_with_rate_limit_retry(url, headers, payload, timeout=30):
-    """requests.post that waits and retries when the provider answers HTTP 429."""
+    """
+    requests.post that waits and retries when the provider answers HTTP 429.
+
+    Total waiting is limited per request by RATE_LIMIT_WAIT_BUDGET (tracked on
+    frappe.local, which is reset for every request and background job). Once the
+    budget is spent the 429 response is returned at once, so the caller fails the
+    item or tries its fallback provider instead of waiting.
+    """
     for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
         response = requests.post(url, headers=headers, json=payload, timeout=timeout)
         if response.status_code != 429 or attempt == RATE_LIMIT_MAX_RETRIES:
             return response
+
         wait = get_rate_limit_wait(response)
+        waited = getattr(frappe.local, "ai_translate_waited", 0)
+        if waited + wait > RATE_LIMIT_WAIT_BUDGET:
+            logger.info(f"Rate limited by {url}, wait budget used up ({waited:.1f}s), not retrying")
+            return response
+
+        frappe.local.ai_translate_waited = waited + wait
         logger.info(f"Rate limited by {url}, retrying in {wait:.1f}s (attempt {attempt + 1})")
         time.sleep(wait)
+    return response
 
 @frappe.whitelist()
 def ai_translate_text(text, target_language="ar", source_language="en", ai_provider="groq"):
@@ -793,8 +826,25 @@ def bulk_ai_translate_items(items_data, target_language="ar", ai_provider="groq"
 	successful_translations = 0
 	failed_translations = 0
 	total_processing_time = 0
+	time_limit_reached = False
+	started = time.monotonic()
 
-	for item in items_data:
+	for index, item in enumerate(items_data):
+		if time.monotonic() - started > BULK_TIME_LIMIT:
+			# Return what is done before the web worker times out; one result per item keeps
+			# the client's index mapping intact.
+			time_limit_reached = True
+			for remaining in items_data[index:]:
+				results.append({
+					'item_code': remaining.get('item_code', ''),
+					'success': False,
+					'error': 'Not translated: time limit reached, run again for the rest',
+					'translated_text': '',
+					'ai_enhanced': False
+				})
+				failed_translations += 1
+			break
+
 		try:
 			item_code = item.get('item_code', '')
 			description = item.get('description', '')
@@ -858,7 +908,8 @@ def bulk_ai_translate_items(items_data, target_language="ar", ai_provider="groq"
 			'ai_enhanced_count': successful_translations,
 			'average_processing_time': total_processing_time / max(successful_translations, 1),
 			'ai_provider': ai_provider,
-			'total_processing_time': total_processing_time
+			'total_processing_time': total_processing_time,
+			'time_limit_reached': time_limit_reached
 		}
 	}
 
