@@ -249,12 +249,11 @@ function quick_translate(frm) {
             });
             return;
         }
-        if (needs_in_words_translation(frm, false)) {
-            translate_in_words(frm, get_language_code(target_language), ai_provider, false);
-        }
+        // in_words changes whenever the total changes, so it is translated on every run
+        translate_in_words(frm, get_language_code(target_language), ai_provider);
         frappe.msgprint({
             title: 'Already Translated',
-            message: 'All items already have a translation. To translate them again, use Smart AI Translate with "Overwrite Existing Translations".',
+            message: 'All items already have a translation (the amount in words was translated again). To translate the items again, use Smart AI Translate with "Overwrite Existing Translations".',
             indicator: 'blue'
         });
         return;
@@ -269,13 +268,10 @@ function quick_translate(frm) {
     );
 }
 
-function needs_in_words_translation(frm, overwrite) {
-    return !!frm.doc.in_words && (overwrite || !frm.doc.custom_translated_in_words);
-}
-
-function translate_in_words(frm, language_code, ai_provider, overwrite) {
-    // One AI call, and only when the in-words text has no translation yet (or overwrite is on)
-    if (!needs_in_words_translation(frm, overwrite)) {
+function translate_in_words(frm, language_code, ai_provider) {
+    // One AI call on every run: in_words changes on every save that changes the total and
+    // custom_translated_in_words is never cleared, so a stored translation may be out of date.
+    if (!frm.doc.in_words) {
         return;
     }
     frappe.call({
@@ -333,8 +329,8 @@ function perform_bulk_ai_translation(frm, items) {
                     }
                 }
                 
-                // Translate in_words if it has no translation yet
-                translate_in_words(frm, language_code, ai_provider, false);
+                // Translate in_words on every run (it changes with the total)
+                translate_in_words(frm, language_code, ai_provider);
                 
                 show_bulk_results(summary);
                 frm.refresh_fields();
@@ -404,8 +400,8 @@ function perform_bulk_translation(frm, settings) {
                     }
                 }
                 
-                // Translate in_words if it has no translation yet, or overwrite is on
-                translate_in_words(frm, language_code, settings.ai_provider, settings.overwrite_existing);
+                // Translate in_words on every run (it changes with the total)
+                translate_in_words(frm, language_code, settings.ai_provider);
                 
                 show_bulk_results(summary);
                 frm.refresh_fields();
