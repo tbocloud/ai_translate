@@ -3,12 +3,59 @@ import requests
 import json
 import logging
 import os
+import time
 from datetime import datetime
 import re
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Used when the site sets no "groq_model" in site_config.json (or GROQ_MODEL env var)
+GROQ_DEFAULT_MODEL = "qwen/qwen3.8-27b"
+
+# On HTTP 429 (rate limit), wait as long as the provider asks and try again
+RATE_LIMIT_MAX_RETRIES = 3
+RATE_LIMIT_MAX_WAIT = 30  # seconds, per retry
+
+
+def get_groq_model():
+    return (frappe.conf.get("groq_model") or os.getenv("GROQ_MODEL") or GROQ_DEFAULT_MODEL).strip()
+
+
+def get_rate_limit_wait(response):
+    """Seconds to wait before retrying, from the Retry-After header or the error message."""
+    wait = None
+    retry_after = response.headers.get("retry-after")
+    if retry_after:
+        try:
+            wait = float(retry_after)
+        except ValueError:
+            wait = None
+
+    if wait is None:
+        # e.g. "Please try again in 6s", "try again in 1m2.5s", "try again in 450ms"
+        ms = re.search(r"try again in ([\d.]+)ms", response.text)
+        sec = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", response.text)
+        if ms:
+            wait = float(ms.group(1)) / 1000
+        elif sec:
+            wait = int(sec.group(1) or 0) * 60 + float(sec.group(2))
+
+    if wait is None:
+        wait = 6
+    return min(max(wait, 1), RATE_LIMIT_MAX_WAIT)
+
+
+def post_with_rate_limit_retry(url, headers, payload, timeout=30):
+    """requests.post that waits and retries when the provider answers HTTP 429."""
+    for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        if response.status_code != 429 or attempt == RATE_LIMIT_MAX_RETRIES:
+            return response
+        wait = get_rate_limit_wait(response)
+        logger.info(f"Rate limited by {url}, retrying in {wait:.1f}s (attempt {attempt + 1})")
+        time.sleep(wait)
 
 @frappe.whitelist()
 def ai_translate_text(text, target_language="ar", source_language="en", ai_provider="groq"):
@@ -147,9 +194,9 @@ Requirements:
 
 Translation:"""
 
-    # Updated to use current available models
+    model = get_groq_model()
     payload = {
-        "model": "qwen/qwen3.8-27b",  # Current production model (as of Oct 2025)
+        "model": model,
         "messages": [
             {
                 "role": "system",
@@ -165,7 +212,7 @@ Translation:"""
         "top_p": 0.9
     }
 
-    response = requests.post(url, headers=headers, json=payload, timeout=30)
+    response = post_with_rate_limit_retry(url, headers, payload, timeout=30)
 
     if response.status_code == 200:
         result = response.json()
@@ -178,7 +225,7 @@ Translation:"""
             return {
                 'translated_text': translated_text,
                 'confidence': 0.95,
-                'model': 'qwen/qwen3.8-27b',
+                'model': model,
                 'provider': 'groq'
             }
         else:
@@ -631,7 +678,7 @@ def get_ai_setup_guide():
             'signup_url': 'https://console.groq.com',
             'api_key_url': 'https://console.groq.com/keys',
             'config_key': 'groq_api_key',
-            'model': 'qwen/qwen3.8-27b',
+            'model': get_groq_model(),
             'speed': 'Ultra Fast',
             'quality': 'Very Good'
         },
@@ -980,7 +1027,7 @@ def test_groq_key(api_key, text):
         "Content-Type": "application/json"
     }
     payload = {
-        "model": "qwen/qwen3.8-27b",  # Current production model
+        "model": get_groq_model(),
         "messages": [{"role": "user", "content": f"Translate to Arabic: {text}"}],
         "max_tokens": 50
     }
