@@ -222,14 +222,23 @@ function show_ai_dialog(frm) {
 // Removed translate_multiple function since grid buttons are removed
 
 function quick_translate(frm) {
-    var items_to_translate = [];
+    // Untranslated rows go first, so a run that stops at the server's time limit
+    // translates the missing rows on the next run. Results are matched to items by
+    // position, so the order is safe to change.
+    var untranslated = [];
+    var translated = [];
     for (var i = 0; i < frm.doc.items.length; i++) {
         var item = frm.doc.items[i];
         if (item.description && item.description.trim()) {
-            items_to_translate.push(item);
+            if (item.custom_translated_description) {
+                translated.push(item);
+            } else {
+                untranslated.push(item);
+            }
         }
     }
-    
+    var items_to_translate = untranslated.concat(translated);
+
     if (items_to_translate.length === 0) {
         frappe.msgprint({
             title: 'No Items to Translate',
@@ -435,9 +444,11 @@ function show_bulk_results(summary) {
             '<div><strong>AI Provider:</strong> ' + (summary.ai_provider || 'Auto').toUpperCase() + '</div>' +
             '<div><strong>Est. Cost:</strong> ~$' + cost_estimate + '</div>' +
             '</div>' +
-            (summary.failed_translations > 0 ? 
+            (summary.failed_translations > 0 ?
                 '<div style="margin-top: 10px; padding: 10px; background: #fff3cd; border-radius: 5px; border: 1px solid #ffeaa7;">' +
-                '<strong>Note:</strong> ' + summary.failed_translations + ' items failed to translate' +
+                (summary.time_limit_reached ?
+                    '<strong>Time limit reached:</strong> run the translation again for the remaining rows' :
+                    '<strong>Note:</strong> ' + summary.failed_translations + ' items failed to translate') +
                 '</div>' : '') +
             '</div>' +
             '</div>',

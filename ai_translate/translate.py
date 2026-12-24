@@ -24,8 +24,9 @@ RATE_LIMIT_DEFAULT_WAIT = 6  # seconds, when the provider gives no usable delay
 RATE_LIMIT_WAIT_BUDGET = 20
 
 # bulk_ai_translate_items stops starting new items after this many seconds,
-# so the items already translated are returned before the worker timeout.
-BULK_TIME_LIMIT = 60
+# so the items already translated are returned before the worker timeout
+# (leaves 30s of the 120s gunicorn timeout for the item in progress).
+BULK_TIME_LIMIT = 90
 
 
 def get_groq_model():
