@@ -222,42 +222,73 @@ function show_ai_dialog(frm) {
 // Removed translate_multiple function since grid buttons are removed
 
 function quick_translate(frm) {
-    // Untranslated rows go first, so a run that stops at the server's time limit
-    // translates the missing rows on the next run. Results are matched to items by
-    // position, so the order is safe to change.
-    var untranslated = [];
-    var translated = [];
+    // Only rows without a translation are sent, so each AI call is made once per row.
+    // A re-run (e.g. after the server's time limit) translates just the missing rows.
+    // To re-translate rows, use Smart AI Translate with "Overwrite Existing Translations".
+    var items_to_translate = [];
+    var has_descriptions = false;
     for (var i = 0; i < frm.doc.items.length; i++) {
         var item = frm.doc.items[i];
         if (item.description && item.description.trim()) {
-            if (item.custom_translated_description) {
-                translated.push(item);
-            } else {
-                untranslated.push(item);
+            has_descriptions = true;
+            if (!item.custom_translated_description) {
+                items_to_translate.push(item);
             }
         }
     }
-    var items_to_translate = untranslated.concat(translated);
+
+    var ai_provider = frm.doc.custom_ai_provider || 'groq';
+    var target_language = get_default_language(frm);
 
     if (items_to_translate.length === 0) {
+        if (!has_descriptions) {
+            frappe.msgprint({
+                title: 'No Items to Translate',
+                message: 'No items with descriptions found in this invoice.',
+                indicator: 'orange'
+            });
+            return;
+        }
+        // in_words changes whenever the total changes, so it is translated on every run
+        translate_in_words(frm, get_language_code(target_language), ai_provider);
         frappe.msgprint({
-            title: 'No Items to Translate',
-            message: 'No items with descriptions found in this invoice.',
-            indicator: 'orange'
+            title: 'Already Translated',
+            message: 'All items already have a translation (the amount in words was translated again). To translate the items again, use Smart AI Translate with "Overwrite Existing Translations".',
+            indicator: 'blue'
         });
         return;
     }
-    
-    var ai_provider = frm.doc.custom_ai_provider || 'groq';
-    var target_language = get_default_language(frm);
-    
+
     frappe.confirm(
-        'Quick AI Translation will use ' + ai_provider.toUpperCase() + ' to translate all ' + 
-        items_to_translate.length + ' items to ' + target_language + '. Continue?',
+        'Quick AI Translation will use ' + ai_provider.toUpperCase() + ' to translate ' +
+        items_to_translate.length + ' untranslated items to ' + target_language + '. Continue?',
         function() {
             perform_bulk_ai_translation(frm, items_to_translate);
         }
     );
+}
+
+function translate_in_words(frm, language_code, ai_provider) {
+    // One AI call on every run: in_words changes on every save that changes the total and
+    // custom_translated_in_words is never cleared, so a stored translation may be out of date.
+    if (!frm.doc.in_words) {
+        return;
+    }
+    frappe.call({
+        method: 'ai_translate.translate.ai_translate_text',
+        args: {
+            text: frm.doc.in_words,
+            target_language: language_code,
+            source_language: 'en',
+            ai_provider: ai_provider
+        },
+        callback: function(res) {
+            if (res.message && res.message.success) {
+                frappe.model.set_value(frm.doctype, frm.docname, 'custom_translated_in_words', res.message.translated_text);
+                frm.refresh_field('custom_translated_in_words');
+            }
+        }
+    });
 }
 
 function perform_bulk_ai_translation(frm, items) {
@@ -298,24 +329,8 @@ function perform_bulk_ai_translation(frm, items) {
                     }
                 }
                 
-                // Translate in_words if present
-                if (frm.doc.in_words) {
-                    frappe.call({
-                        method: 'ai_translate.translate.ai_translate_text',
-                        args: {
-                            text: frm.doc.in_words,
-                            target_language: language_code,
-                            source_language: 'en',
-                            ai_provider: ai_provider
-                        },
-                        callback: function(res) {
-                            if (res.message && res.message.success) {
-                                frappe.model.set_value(frm.doctype, frm.docname, 'custom_translated_in_words', res.message.translated_text);
-                                frm.refresh_field('custom_translated_in_words');
-                            }
-                        }
-                    });
-                }
+                // Translate in_words on every run (it changes with the total)
+                translate_in_words(frm, language_code, ai_provider);
                 
                 show_bulk_results(summary);
                 frm.refresh_fields();
@@ -385,24 +400,8 @@ function perform_bulk_translation(frm, settings) {
                     }
                 }
                 
-                // Translate in_words if present
-                if (frm.doc.in_words) {
-                    frappe.call({
-                        method: 'ai_translate.translate.ai_translate_text',
-                        args: {
-                            text: frm.doc.in_words,
-                            target_language: language_code,
-                            source_language: 'en',
-                            ai_provider: settings.ai_provider
-                        },
-                        callback: function(res) {
-                            if (res.message && res.message.success) {
-                                frappe.model.set_value(frm.doctype, frm.docname, 'custom_translated_in_words', res.message.translated_text);
-                                frm.refresh_field('custom_translated_in_words');
-                            }
-                        }
-                    });
-                }
+                // Translate in_words on every run (it changes with the total)
+                translate_in_words(frm, language_code, settings.ai_provider);
                 
                 show_bulk_results(summary);
                 frm.refresh_fields();
